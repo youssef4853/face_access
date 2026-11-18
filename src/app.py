@@ -9,13 +9,14 @@ from PIL import Image
 
 import access_log
 from face_utils import mtcnn, embed
-
+from tracker import FaceTracker
 # ---------------- Settings ----------------
 THRESHOLD = float(sys.argv[1]) if len(sys.argv) > 1 else 0.6
 DETECT_WIDTH = 480      # frame is downscaled to this width for detection (faster)
 PROCESS_EVERY = 3       # run detection + recognition every N frames
 COOLDOWN = 5            # seconds between two log entries for the same identity
 MARGIN = 20             # pixels added around the detected face
+MIN_HITS = 2            # a track must be seen twice before it is logged
 # ------------------------------------------
 
 db = pickle.load(open("db/embeddings.pkl", "rb"))
@@ -62,7 +63,9 @@ def recognize(frame):
 
 
 cap = cv2.VideoCapture(0)   # on Windows, if it fails, try: cv2.VideoCapture(0, cv2.CAP_DSHOW)
-results, frame_id, last_logged = [], 0, {}
+tracker = FaceTracker()
+cap = cv2.VideoCapture(0)   # on Windows, if it fails, try: cv2.VideoCapture(0, cv2.CAP_DSHOW)
+tracks, frame_id, last_logged = [], 0, {}
 fps, t_prev = 0.0, time.time()
 print(f"Running with threshold = {THRESHOLD}. Press Q to quit, S to save a screenshot.")
 
@@ -72,28 +75,28 @@ while True:
         print("Cannot read from webcam.")
         break
 
-    # Detection + recognition (every N frames)
+    # Detection + recognition + tracking (every N frames)
     if frame_id % PROCESS_EVERY == 0:
-        results = recognize(frame)
+        tracks = tracker.update(recognize(frame))
         now = time.time()
-        for r in results:
-            if now - last_logged.get(r["name"], 0) > COOLDOWN:
-                access_log.log_attempt(r["name"], r["score"], r["granted"])
-                last_logged[r["name"]] = now
+        for t in tracks:
+            if t.hits >= MIN_HITS and t.missed == 0 and now - last_logged.get(t.name, 0) > COOLDOWN:
+                access_log.log_attempt(t.name, t.score, t.granted)
+                last_logged[t.name] = now
     frame_id += 1
 
     # Draw boxes
-    for r in results:
-        x1, y1, x2, y2 = r["box"]
-        color = (0, 200, 0) if r["granted"] else (0, 0, 255)
-        label = f'{r["name"].replace("_", " ")} {r["score"]:.2f}'
+    for t in tracks:
+        x1, y1, x2, y2 = t.box.astype(int)
+        color = (0, 200, 0) if t.granted else (0, 0, 255)
+        label = f"#{t.id} {t.name.replace('_', ' ')} {t.score:.2f}"
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         cv2.putText(frame, label, (x1, max(20, y1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
     # Status banner
-    if results:
-        any_granted = any(r["granted"] for r in results)
+    if tracks:
+        any_granted = any(t.granted for t in tracks)
         text = "ACCESS GRANTED" if any_granted else "ACCESS DENIED"
         color = (0, 200, 0) if any_granted else (0, 0, 255)
         cv2.putText(frame, text, (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.2, color, 3)
